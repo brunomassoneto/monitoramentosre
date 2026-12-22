@@ -99,12 +99,12 @@ Endpoints usados:
 contrato público de estabilidade. Pode mudar de formato sem aviso. Por isso
 existe uma fonte de reserva (abaixo).
 
-**Conexão intermitente.** A API do SRE recusa conexões de forma intermitente
-quando acessada de fora do Brasil (os runners do GitHub ficam em datacenter
-no exterior): historicamente ~46% das tentativas falhavam no *connect*, mas a
-tentativa seguinte costuma funcionar. Por isso o robô tenta a coleta várias
-vezes (`SRE_TENTATIVAS`, padrão 5) com backoff antes de desistir — isso
-derruba a taxa de falha de ~46% para ~2%.
+**Conexão que depende da máquina.** O GitHub sorteia uma máquina a cada
+execução, e algumas não alcançam a CVM. Quando isso acontece, repetir na mesma
+máquina não resolve. Por isso o robô tenta 2 vezes (`SRE_TENTATIVAS` no
+workflow; o padrão do código é 5) e, se não conseguir, **pede uma execução nova,
+em outra máquina**, até 3 trocas seguidas. A execução que falhou aparece em
+**vermelho** na aba Actions; se a seguinte estiver verde, está resolvido.
 
 ### Modo reserva (degradado)
 
@@ -114,9 +114,9 @@ estado. Quando o SRE voltar, as ofertas reais surgidas no período são
 capturadas normalmente na próxima verificação via SRE.
 
 O aviso de "modo reserva" no Telegram só é enviado depois de
-**`LIMIAR_AVISO_RESERVA` verificações CONSECUTIVAS falhando** (padrão: 2) — ou
-seja, quando a CVM está realmente fora por horas, não num blip transitório de
-uma execução isolada. Mesmo assim, no máximo um aviso a cada 12h. Um contador
+**`LIMIAR_AVISO_RESERVA` verificações CONSECUTIVAS falhando** (4 no workflow: a
+execução original e as 3 trocas de máquina; o padrão do código é 2) — ou seja,
+quando trocar de máquina não resolveu. Mesmo assim, no máximo um aviso a cada 12h. Um contador
 (`falhas_consecutivas`) no estado é zerado assim que o SRE responde.
 
 Esse aviso é **administrativo** (diagnóstico, não uma oferta real) e por isso
@@ -224,11 +224,11 @@ Tudo no bloco **CONFIGURAÇÃO**:
 - **`QTD_OFERTAS_VERIFICAR`** — quantas ofertas recentes buscar por verificação
   (padrão: 200). Aumente se o robô ficar muito tempo parado.
 - **`SRE_TENTATIVAS`** — quantas vezes tentar a coleta no SRE antes de cair em
-  modo reserva (padrão: 5). Lida com a conexão intermitente da CVM.
+  modo reserva (padrão: 5; o workflow usa 2 e troca de máquina).
 - **`SRE_TIMEOUT`** — tupla `(connect, read)` em segundos (padrão: 15, 60).
   Connect curto para falhar rápido e partir para a próxima tentativa.
 - **`LIMIAR_AVISO_RESERVA`** — nº de verificações consecutivas falhando antes
-  de avisar no Telegram (padrão: 2). Evita ruído por falha isolada.
+  de avisar no Telegram (padrão: 2; o workflow usa 4).
 
 > Esses três últimos também podem ser sobrescritos por variáveis de ambiente
 > de mesmo nome (ex.: `SRE_TENTATIVAS=8`).
@@ -256,8 +256,7 @@ Tudo no bloco **CONFIGURAÇÃO**:
     trata a volta como “primeira execução” (registra tudo sem notificar) e
     as ofertas do intervalo não são alertadas.
 - **Se chegar um aviso de “modo reserva” no canal**, é sinal de que a API do
-  SRE não respondeu em **2+ verificações seguidas** (a CVM está fora há
-  horas). Os alertas individuais ficam suspensos nesse intervalo. O aviso é
+  SRE não respondeu em **4+ verificações seguidas**, em máquinas diferentes. Os alertas individuais ficam suspensos nesse intervalo. O aviso é
   repetido no máximo a cada 12h; se persistir por muitas horas, a API do SRE
   pode ter mudado e o robô precisa de revisão (rode `inspecionar` para
   diagnosticar). Falhas isoladas e transitórias **não** geram aviso — são
