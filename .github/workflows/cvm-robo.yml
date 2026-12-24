@@ -62,6 +62,10 @@ on:
           - testar-telegram    # só envia uma mensagem de teste
           - inspecionar        # só baixa os dados e mostra as colunas do CSV
           - semear-silencioso  # marca ofertas atuais como já-vistas (sem notificar)
+      retomada:
+        description: 'Uso interno: nº da troca de máquina (deixe 0)'
+        type: string
+        default: '0'
 
 # Evita que duas execuções rodem ao mesmo tempo (e disputem o cache).
 concurrency:
@@ -69,9 +73,11 @@ concurrency:
   cancel-in-progress: false
 
 # O passo de keepalive (no fim do job) precisa empurrar um commit para
-# zerar o contador de inatividade do GitHub. Só 'contents' é liberado.
+# zerar o contador de inatividade do GitHub ('contents'), e o passo de troca
+# de máquina precisa disparar uma execução nova ('actions'). Nada além disso.
 permissions:
   contents: write
+  actions: write
 
 jobs:
   verificar-ofertas:
@@ -89,27 +95,39 @@ jobs:
         run: pip install -r requirements.txt
 
       # Restaura o estado_ofertas.json da execução anterior.
-      # A 'key' é única por execução (github.run_id), então toda run é um
+      # A 'key' é única por execução e por tentativa (run_attempt: sem ele, um
+      # "Re-run" leria o estado antigo e repetiria alertas), então toda run é um
       # "cache miss" no key exato -> o Actions restaura pelo 'restore-keys'
-      # (a versão mais recente) e, no fim do job, salva um cache novo com o
-      # estado atualizado. É o padrão recomendado para "cache que muda".
+      # (a versão mais recente); o passo "Salvar o estado" grava um cache novo
+      # com o estado atualizado. Restaurar e salvar são passos separados de
+      # propósito: o actions/cache único só salva se o job terminar verde, e
+      # perderíamos a contagem de falhas quando a CVM não responde.
       - name: Restaurar o estado da última execução
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: estado_ofertas.json
-          key: cvm-estado-${{ github.run_id }}
+          key: cvm-estado-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             cvm-estado-
 
       - name: Rodar o robô
+        id: robo
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
           # Em execução agendada não há "input"; o padrão vira 'verificar'.
           MODO: ${{ github.event.inputs.modo || 'verificar' }}
+          # Insistir na mesma máquina não adianta: em 123 execuções (nov-dez/26)
+          # ou a 1ª tentativa funcionou, ou as 5 falharam. Duas bastam; quem
+          # recupera é a troca de máquina, no último passo.
+          SRE_TENTATIVAS: '2'
+          # Avisa no Telegram só quando a cadeia inteira falhou: a execução
+          # original + 3 trocas de máquina (MAX_RETOMADAS, no último passo).
+          LIMIAR_AVISO_RESERVA: '4'
         run: |
           echo "Modo: $MODO"
+          rc=0
           case "$MODO" in
             testar-telegram)
               python cvm_telegram_bot.py --test-telegram
@@ -121,9 +139,22 @@ jobs:
               python cvm_telegram_bot.py --seed-silent
               ;;
             *)
-              python cvm_telegram_bot.py
+              python cvm_telegram_bot.py || rc=$?
               ;;
           esac
+          # 75 = a API do SRE não respondeu (SAIDA_SEM_SRE no robô). Não falha
+          # aqui para o estado ser salvo; quem falha é o último passo.
+          if [ "$rc" -eq 75 ]; then
+            echo "sem_sre=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Salvar o estado
+        uses: actions/cache/save@v4
+        with:
+          path: estado_ofertas.json
+          key: cvm-estado-${{ github.run_id }}-${{ github.run_attempt }}
 
       # -----------------------------------------------------------------
       # KEEPALIVE — impede o GitHub de desativar o robô por inatividade.
@@ -169,3 +200,32 @@ jobs:
             -m 'Keepalive: manter o agendamento do robô ativo' \
             -m 'Commit vazio automático, sem mudança de código. O GitHub desativa workflows agendados após 60 dias sem atividade no repositório; este commit zera esse contador.'
           git push origin "HEAD:${{ github.ref_name }}"
+
+      # -----------------------------------------------------------------
+      # TROCA DE MÁQUINA — quando a CVM não responde.
+      #
+      # O GitHub sorteia a máquina a cada execução. Entre 13/11 e 21/12/2026,
+      # as 5 falhas de conexão caíram todas em us-west-2 (AWS) e westus2
+      # (Azure): 5 de 25 execuções ali, contra 0 de 98 nas outras regiões.
+      # Então, em vez de insistir, pedimos uma execução nova e falhamos esta,
+      # para aparecer em vermelho na aba Actions.
+      #
+      # O limite evita laço infinito quando a CVM está fora do ar de verdade.
+      # A execução nova só começa quando esta termina (concurrency, acima).
+      # -----------------------------------------------------------------
+      - name: CVM não respondeu (pedir outra máquina e falhar)
+        if: ${{ !cancelled() && steps.robo.outputs.sem_sre == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETOMADA: ${{ github.event.inputs.retomada || '0' }}
+          MAX_RETOMADAS: 3
+        run: |
+          if [ "$RETOMADA" -lt "$MAX_RETOMADAS" ]; then
+            proxima=$((RETOMADA + 1))
+            gh workflow run cvm-robo.yml --repo "$GITHUB_REPOSITORY" \
+              --ref "$GITHUB_REF_NAME" -f modo=verificar -f retomada="$proxima"
+            echo "::error::A leitura da CVM falhou nesta máquina. Pedida outra ($proxima de $MAX_RETOMADAS)."
+          else
+            echo "::error::A leitura da CVM falhou em $((RETOMADA + 1)) máquinas seguidas. Fica para o próximo agendamento."
+          fi
+          exit 1

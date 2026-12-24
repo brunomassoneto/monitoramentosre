@@ -172,10 +172,9 @@ QTD_OFERTAS_VERIFICAR = int(os.environ.get("QTD_OFERTAS_VERIFICAR", "200"))
 INSPECT_QTD = int(os.environ.get("INSPECT_QTD", "2000"))
 INSPECT_DIAS = int(os.environ.get("INSPECT_DIAS", "730"))
 
-# A API do SRE recusa/derruba conexões de forma INTERMITENTE quando acessada
-# dos runners do GitHub (datacenter fora do Brasil): ~metade das tentativas
-# falha no connect, mas a tentativa seguinte costuma funcionar. Por isso o
-# robô tenta várias vezes antes de desistir.
+# Quantas vezes tentar a coleta antes de desistir. Cobre queda momentânea. Não
+# cobre a máquina do GitHub que não alcança a CVM: ali todas as tentativas
+# falham, e quem resolve é o workflow, trocando de máquina (e usando só 2).
 SRE_TENTATIVAS = int(os.environ.get("SRE_TENTATIVAS", "5"))
 # Timeout (connect, read) em segundos. Connect curto para falhar rápido e
 # partir logo para a próxima tentativa; read mais folgado.
@@ -186,6 +185,20 @@ SRE_TIMEOUT = (
 # Só avisa "modo reserva" no Telegram depois de N verificações consecutivas
 # falhando (uma falha isolada — comum e transitória — não gera mensagem).
 LIMIAR_AVISO_RESERVA = int(os.environ.get("LIMIAR_AVISO_RESERVA", "2"))
+
+# Código de saída quando a API do SRE não respondeu (75 = "falha temporária",
+# convenção EX_TEMPFAIL do Unix). O workflow usa este código para pedir uma
+# execução nova, em outra máquina; erro de programa sai com 1, como sempre.
+SAIDA_SEM_SRE = 75
+
+# Limite de envio do Telegram (HTTP 429): ele diz quantos segundos esperar.
+# O robô espera e reenvia, até TELEGRAM_TENTATIVAS vezes por mensagem. Se a
+# espera pedida passar do teto, desiste: o alerta fica para a próxima execução.
+TELEGRAM_TENTATIVAS = 3
+TELEGRAM_ESPERA_MAX = 60
+# Teto da espera somada numa verificação. Atingido, o robô para de esperar:
+# o estado só é salvo no fim, e uma execução longa demais arrisca perdê-lo.
+TELEGRAM_ESPERA_TOTAL = 300
 
 # --- Fontes de dados --------------------------------------------------
 SRE_BASE = "https://web.cvm.gov.br/sre-publico-cvm"
@@ -591,10 +604,8 @@ def coletar_do_sre_resiliente():
     """
     Chama coletar_do_sre() com várias tentativas e backoff crescente.
 
-    A API do SRE costuma recusar a conexão de forma intermitente quando
-    acessada de fora do Brasil (runners do GitHub): a falha é por tentativa
-    e independente, então repetir quase sempre resolve. Cada tentativa cria
-    uma sessão nova (conexão nova). Lança a última exceção se todas falharem.
+    Cada tentativa cria uma sessão nova (conexão nova). Lança a última exceção
+    se todas falharem; ver SRE_TENTATIVAS para o que isto cobre e não cobre.
     """
     ultima_exc = None
     for tentativa in range(1, SRE_TENTATIVAS + 1):
@@ -708,7 +719,19 @@ def salvar_estado(estado: dict) -> None:
 # -------------------------------------------------------------------
 # Telegram
 # -------------------------------------------------------------------
+_espera_usada = 0   # segundos já esperados nesta verificação (ver ESPERA_TOTAL)
+
+
+def _espera_pedida(resp) -> int:
+    """Segundos que o Telegram mandou esperar num HTTP 429 (30 se não disser)."""
+    try:
+        return int(resp.json()["parameters"]["retry_after"])
+    except (ValueError, KeyError, TypeError):
+        return 30
+
+
 def enviar_telegram(texto: str, chat_id: str = None) -> bool:
+    global _espera_usada
     destino = chat_id or TELEGRAM_CHAT_ID
     if (not TELEGRAM_BOT_TOKEN or "COLE_AQUI" in TELEGRAM_BOT_TOKEN
             or not destino or "COLE_AQUI" in destino):
@@ -722,11 +745,24 @@ def enviar_telegram(texto: str, chat_id: str = None) -> bool:
         "disable_web_page_preview": True,
     }
     try:
-        resp = requests.post(url, data=payload, timeout=30)
-        if resp.status_code == 200 and resp.json().get("ok"):
-            return True
-        log.error("Telegram recusou a mensagem: %s %s",
-                  resp.status_code, resp.text[:300])
+        for tentativa in range(1, TELEGRAM_TENTATIVAS + 1):
+            resp = requests.post(url, data=payload, timeout=30)
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return True
+            # Só o 429 é repetido: a mensagem foi recusada, não há risco de
+            # duplicar. Os outros erros não se resolvem esperando.
+            if resp.status_code == 429 and tentativa < TELEGRAM_TENTATIVAS:
+                espera = _espera_pedida(resp) + 1
+                if (espera <= TELEGRAM_ESPERA_MAX
+                        and _espera_usada + espera <= TELEGRAM_ESPERA_TOTAL):
+                    log.info("Limite de envio do Telegram: esperando %ds.",
+                             espera)
+                    _espera_usada += espera
+                    time.sleep(espera)
+                    continue
+            log.error("Telegram recusou a mensagem: %s %s",
+                      resp.status_code, resp.text[:300])
+            return False
         return False
     except Exception as exc:  # noqa: BLE001
         log.error("Erro ao falar com o Telegram: %s", exc)
@@ -900,7 +936,10 @@ def formatar_mensagem(o: Oferta) -> str:
 # -------------------------------------------------------------------
 # Núcleo: uma verificação
 # -------------------------------------------------------------------
-def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
+def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> bool:
+    """Uma verificação completa. Devolve False se a API do SRE não respondeu."""
+    global _espera_usada
+    _espera_usada = 0
     estado = carregar_estado()
     primeira = estado.get("primeira_execucao", False) or not STATE_FILE.exists()
     ofertas_estado = dict(estado.get("ofertas", {}))
@@ -932,8 +971,8 @@ def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
     #
     # Anti-ruído: uma falha ISOLADA do SRE é comum e transitória, então não
     # vale uma mensagem. Só avisamos depois de LIMIAR_AVISO_RESERVA
-    # verificações CONSECUTIVAS falhando (= a CVM está realmente fora por
-    # horas), e ainda assim no máximo uma vez a cada 12h.
+    # verificações CONSECUTIVAS falhando (no GitHub, 4 máquinas seguidas), e
+    # ainda assim no máximo uma vez a cada 12h.
     if usou_reserva:
         falhas = int(estado.get("falhas_consecutivas", 0) or 0) + 1
         estado["falhas_consecutivas"] = falhas
@@ -971,7 +1010,7 @@ def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
         log.info("Modo reserva ativo (%dª falha consecutiva); alertas "
                  "suspensos; estado preservado.%s", falhas,
                  "" if precisa_avisar else " (aviso suprimido)")
-        return
+        return False
 
     # SRE respondeu: zera o contador de falhas consecutivas.
     if estado.get("falhas_consecutivas"):
@@ -989,7 +1028,7 @@ def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
             salvar_estado(estado)
         log.info("Primeira execução: %d ofertas semeadas no estado SEM "
                  "notificar.", len(ofertas))
-        return
+        return True
 
     # Detecta novidades e mudanças de fase.
     eventos = []
@@ -1008,7 +1047,7 @@ def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
             estado["ofertas"] = ofertas_estado
             estado["primeira_execucao"] = False
             salvar_estado(estado)
-        return
+        return True
 
     log.info("%d novidade(s) encontrada(s).", len(eventos))
 
@@ -1051,6 +1090,7 @@ def verificar(dry_run: bool = False, notificar_primeira: bool = False) -> None:
     if not dry_run:
         salvar_estado(estado)
     log.info("Verificação concluída: %d/%d alertas enviados.", enviadas, len(eventos))
+    return True
 
 
 # -------------------------------------------------------------------
@@ -1265,8 +1305,10 @@ def main() -> None:
                 log.info("Encerrado pelo usuário.")
                 break
     else:
-        verificar(dry_run=args.dry_run,
-                  notificar_primeira=args.notify_on_first_run)
+        leu_sre = verificar(dry_run=args.dry_run,
+                            notificar_primeira=args.notify_on_first_run)
+        if not leu_sre:
+            sys.exit(SAIDA_SEM_SRE)
 
 
 if __name__ == "__main__":
